@@ -886,3 +886,136 @@ export async function apiStats(creator?: string): Promise<ApiStats> {
   }
   return parsed.value;
 }
+
+export interface ApiNotification {
+  id: string;
+  type: string;
+  title: string;
+  message: string;
+  category: string;
+  isUrgent: boolean;
+  isRead: boolean;
+  timestamp: string;
+  activityId?: string;
+}
+
+export interface ApiNotificationListOptions {
+  cursor?: string;
+  status?: "all" | "read" | "unread";
+  includeArchived?: boolean;
+  limit?: number;
+}
+
+export interface ApiNotificationListResult {
+  items: ApiNotification[];
+  nextCursor: string | null;
+}
+
+export function parseApiNotification(raw: unknown): ParseResult<ApiNotification> {
+  if (!isRecord(raw)) {
+    return { ok: false, issues: ["Notification must be an object."] };
+  }
+  const issues: string[] = [];
+  if (!isNonEmptyString(raw.id)) {
+    issues.push("Notification id must be a non-empty string.");
+  }
+  if (issues.length > 0) return { ok: false, issues };
+
+  const id = (raw.id as string).trim();
+  const type = isNonEmptyString(raw.type) ? raw.type : "system_announcement";
+  const title = isNonEmptyString(raw.title) ? raw.title : "Notification";
+  const message =
+    typeof raw.message === "string"
+      ? raw.message
+      : typeof raw.body === "string"
+        ? raw.body
+        : "";
+  const category = isNonEmptyString(raw.category) ? raw.category : "system";
+  const isUrgent = Boolean(raw.isUrgent ?? raw.urgent ?? false);
+  const isRead = Boolean(raw.isRead ?? raw.read ?? (typeof raw.readAt === "string" && raw.readAt.length > 0));
+  const rawTs = raw.timestamp ?? raw.createdAt ?? raw.updatedAt;
+  const timestamp =
+    typeof rawTs === "string" && !Number.isNaN(Date.parse(rawTs))
+      ? new Date(rawTs).toISOString()
+      : new Date(0).toISOString();
+  const activityId = isNonEmptyString(raw.activityId) ? raw.activityId.trim() : undefined;
+
+  return {
+    ok: true,
+    value: {
+      id,
+      type,
+      title,
+      message,
+      category,
+      isUrgent,
+      isRead,
+      timestamp,
+      ...(activityId ? { activityId } : {}),
+    },
+  };
+}
+
+export function isApiNotification(raw: unknown): raw is ApiNotification {
+  return parseApiNotification(raw).ok;
+}
+
+export async function apiListNotifications(
+  options: ApiNotificationListOptions = {},
+): Promise<ApiNotificationListResult> {
+  if (!isApiEnabled()) throw new ApiError("API not configured", 0);
+  const params = new URLSearchParams();
+  if (options.cursor) params.set("cursor", options.cursor);
+  if (options.status) params.set("status", options.status);
+  if (options.includeArchived !== undefined) {
+    params.set("includeArchived", String(options.includeArchived));
+  }
+  if (typeof options.limit === "number" && Number.isFinite(options.limit)) {
+    params.set("limit", String(options.limit));
+  }
+  const qs = params.toString();
+  const endpoint = `/notifications${qs ? `?${qs}` : ""}`;
+  const raw = await request<unknown>(endpoint);
+
+  let rawItems: unknown[];
+  let nextCursor: string | null = null;
+
+  if (Array.isArray(raw)) {
+    rawItems = raw;
+  } else if (isRecord(raw) && Array.isArray(raw.items)) {
+    rawItems = raw.items;
+    nextCursor = isNonEmptyString(raw.nextCursor) ? raw.nextCursor : null;
+  } else if (isRecord(raw) && Array.isArray(raw.notifications)) {
+    rawItems = raw.notifications;
+    nextCursor = isNonEmptyString(raw.nextCursor) ? raw.nextCursor : null;
+  } else {
+    throw invalidResponseError(endpoint, ["Expected a list of notifications."]);
+  }
+
+  const items: ApiNotification[] = [];
+  rawItems.forEach((entry, index) => {
+    const parsed = parseApiNotification(entry);
+    if (!parsed.ok) {
+      logger.warn("Dropping invalid notification from API response", {
+        endpoint,
+        index,
+        issues: parsed.issues,
+      });
+      return;
+    }
+    items.push(parsed.value);
+  });
+
+  return { items, nextCursor };
+}
+
+export async function apiMarkNotificationRead(id: string): Promise<void> {
+  if (!isApiEnabled()) throw new ApiError("API not configured", 0);
+  const endpoint = `/notifications/${encodeURIComponent(id)}/read`;
+  await request<unknown>(endpoint, { method: "PATCH" });
+}
+
+export async function apiMarkAllNotificationsRead(): Promise<void> {
+  if (!isApiEnabled()) throw new ApiError("API not configured", 0);
+  await request<unknown>("/notifications/read-all", { method: "POST" });
+}
